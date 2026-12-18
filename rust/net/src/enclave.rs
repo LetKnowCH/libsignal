@@ -23,7 +23,6 @@ use libsignal_net_infra::ws::{self, WebSocketConnectError, WebSocketError};
 
 use crate::env::{DomainConfig, SvrBEnv};
 use crate::infra::{EnableDomainFronting, EnforceMinimumTls, OverrideNagleAlgorithm};
-use crate::svr::SvrConnection;
 use crate::ws::WebSocketServiceConnectError;
 
 pub trait AsRaftConfig<'a> {
@@ -53,6 +52,8 @@ pub enum Cdsi {}
 
 pub enum SvrSgx {}
 
+pub enum SvrNitro {}
+
 impl EnclaveKind for Cdsi {
     type RaftConfigType = ();
     fn url_path(enclave: &[u8]) -> PathAndQuery {
@@ -69,6 +70,15 @@ impl EnclaveKind for SvrSgx {
 }
 
 impl SvrBFlavor for SvrSgx {}
+
+impl EnclaveKind for SvrNitro {
+    type RaftConfigType = &'static RaftConfig;
+    fn url_path(_enclave: &[u8]) -> PathAndQuery {
+        PathAndQuery::from_static("/v1/enclave")
+    }
+}
+
+impl SvrBFlavor for SvrNitro {}
 
 /// Log-safe human-readable label for a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,7 +175,7 @@ pub trait PpssSetup {
 }
 
 impl PpssSetup for SvrBEnv<'_> {
-    type ConnectionResults = Result<SvrConnection<SvrSgx>, Error>;
+    type ConnectionResults = Result<LabeledConnection, Error>;
     type ServerIds = [u64; 1];
 
     fn server_ids() -> Self::ServerIds {
@@ -207,6 +217,22 @@ pub struct EnclaveEndpoint<'a, E: EnclaveKind> {
     pub domain_config: DomainConfig,
     pub ws_config: ws::Config,
     pub params: EndpointParams<'a, E>,
+}
+
+/// A configured SVRB endpoint with its attestation kind fixed before connecting.
+#[derive(Clone)]
+pub enum SvrBEndpoint<'a> {
+    Sgx(EnclaveEndpoint<'a, SvrSgx>),
+    Nitro(EnclaveEndpoint<'a, SvrNitro>),
+}
+
+impl SvrBEndpoint<'_> {
+    pub fn domain_config(&self) -> &DomainConfig {
+        match self {
+            Self::Sgx(endpoint) => &endpoint.domain_config,
+            Self::Nitro(endpoint) => &endpoint.domain_config,
+        }
+    }
 }
 
 pub trait NewHandshake: EnclaveKind + Sized {
@@ -335,6 +361,35 @@ impl NewHandshake for SvrSgx {
     }
 }
 
+// SvrNitro carries PCR0, PCR1, and PCR2 in that order, not an SGX MRENCLAVE.
+fn expected_nitro_pcrs(bytes: &[u8]) -> enclave::Result<attest::nitro::ExpectedPcrs> {
+    if bytes.len() != 3 * 48 {
+        return Err(enclave::Error::AttestationDataError {
+            reason: "Nitro recovery policy requires exactly three SHA-384 PCRs".into(),
+        });
+    }
+    let mut pcrs = [[0u8; 48]; 3];
+    for (pcr, bytes) in pcrs.iter_mut().zip(bytes.chunks_exact(48)) {
+        pcr.copy_from_slice(bytes);
+    }
+    Ok(attest::nitro::ExpectedPcrs(pcrs))
+}
+
+impl NewHandshake for SvrNitro {
+    fn new_handshake(
+        params: &EndpointParams<Self>,
+        attestation_message: &[u8],
+    ) -> enclave::Result<enclave::Handshake> {
+        let expected = expected_nitro_pcrs(params.mr_enclave.as_ref())?;
+        attest::svr2::new_nitro_handshake(
+            &expected,
+            attestation_message,
+            SystemTime::now(),
+            params.raft_config,
+        )
+    }
+}
+
 impl NewHandshake for Cdsi {
     fn new_handshake(
         params: &EndpointParams<Self>,
@@ -345,5 +400,32 @@ impl NewHandshake for Cdsi {
             attestation_message,
             SystemTime::now(),
         )
+    }
+}
+
+#[cfg(test)]
+mod nitro_adapter_tests {
+    use super::*;
+
+    #[test]
+    fn pcr_order_is_preserved() {
+        let mut bytes = [0u8; 144];
+        bytes[..48].fill(1);
+        bytes[48..96].fill(2);
+        bytes[96..].fill(3);
+        assert_eq!(expected_nitro_pcrs(&bytes).unwrap().0, [[1; 48], [2; 48], [3; 48]]);
+    }
+
+    #[test]
+    fn rejects_invalid_pcr_lengths() {
+        for len in [0, 32, 48, 96, 143, 145] {
+            assert!(expected_nitro_pcrs(&vec![1; len]).is_err());
+        }
+    }
+
+    #[test]
+    fn nitro_path_is_fixed_and_sgx_path_is_unchanged() {
+        assert_eq!(SvrNitro::url_path(&[1; 144]).as_str(), "/v1/enclave");
+        assert_eq!(SvrSgx::url_path(&[0xab; 2]).as_str(), "/v1/abab");
     }
 }

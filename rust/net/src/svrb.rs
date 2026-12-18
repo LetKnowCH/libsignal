@@ -583,7 +583,7 @@ pub mod test_support {
             &self,
             auth: &Auth,
         ) -> <Self as PpssSetup>::ConnectionResults {
-            super::direct::direct_connect(
+            super::direct::direct_connect_endpoint(
                 self.current()
                     .next()
                     .expect("should have at least one current SVRB"),

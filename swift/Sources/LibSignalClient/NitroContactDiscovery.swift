@@ -2,6 +2,12 @@
 import Foundation
 import Security
 
+private enum NitroCdsiLimitsEnum {
+    static let maxE164sPerRequest = 5_000
+    static let maxAccessKeysPerRequest = 1_000
+    static let maxMessageBytes = 256 * 1024
+}
+
 /// A complete CDSI transport for the LetKnow Nitro service.
 /// Configuration must come from a trusted release, including PCRs and any private TLS root.
 @available(iOS 15.0, macOS 12.0, *)
@@ -40,7 +46,12 @@ public final class NitroContactDiscovery: Sendable {
     public static func letKnowStage() throws -> NitroContactDiscovery {
         try NitroContactDiscovery(
             endpoint: URL(string: "wss://chat.stage.letknow.info:8443/v1/nitro/discovery")!,
-            expectedPcrs: Data(base64Encoded: "8O1UT3bHna2fcy6s0fqNVjgBxOBkeyRsEc8HxQMmB4cInSX6xr3hLFSMfzapc5frS01bNmGz78EpIJAMgOEm5M54PFIt5sAqKlv3rzorkye4Z3bxiOS+HBxAShKdvaSTfEHk4Eu70WkpG+AMwE7FXhxktuZ7CeEGn/5DnCMfeXbYOibmE2JIE4D1zegRC4QS")!,
+            expectedPcrs: Data(
+                base64Encoded:
+                    "PpIsmXDdSvy6OnCVsEMxu/aH7sWpql0JzSY1b7Sk2bqOq6vKAiz6/5BscrQcuPb+" +
+                    "S01bNmGz78EpIJAMgOEm5M54PFIt5sAqKlv3rzorkye4Z3bxiOS+HBxAShKdvaST" +
+                    "l5Pkxg/r4s+FPaKknHwU9w1Yg47dkrNiJIBSqF7+uYL8l3WIdvgRjfdfhYE7thl3"
+            )!,
             tlsRootCertificate: Data(base64Encoded: "MIIBdDCCARqgAwIBAgIQTrYorRxuage2TJxBV9isOjAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9MZXRLbm93IFJvb3QgQ0EwHhcNMjYwOTE5MTE1NDM1WhcNMzYwOTE2MTE1NDM1WjAaMRgwFgYDVQQDDA9MZXRLbm93IFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATysbi0IGsvGSzEtu6tJaPcLoTa5SsRS5dJOPpn9RfvZwHvSj3SfzB06prt/QdFzk+6BfVn37ugzt0Yvt9Nv/kro0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUeNIjDZ4t36dNkiuF0vsCjDOp6lwwCgYIKoZIzj0EAwIDSAAwRQIgWvb8WZDf3WwzslCob4TFOuPLkBSdJHj8++uFMl5i6I0CIQC9mcYd97sLvsQb9dv2zBzIfXxdFXzooTTkc6iACxC5Nw==")!
         )
     }
@@ -76,8 +87,9 @@ public final class NitroContactDiscovery: Sendable {
         onToken: @Sendable (Data) async throws -> Void
     ) async throws -> Result {
         let requested = previousE164s + newE164s
-        guard !requested.isEmpty, requested.count <= 1000,
-              previousE164s.count + discardE164s.count <= 1000, accessKeys.count <= 1000,
+        guard !requested.isEmpty, requested.count <= NitroCdsiLimitsEnum.maxE164sPerRequest,
+              previousE164s.count + discardE164s.count <= NitroCdsiLimitsEnum.maxE164sPerRequest,
+              accessKeys.count <= NitroCdsiLimitsEnum.maxAccessKeysPerRequest,
               (requested + discardE164s).allSatisfy({ (1...999_999_999_999_999).contains($0) }),
               token.isEmpty || token.count == 65,
               !username.isEmpty, username.utf8.count <= 128, !username.contains(":"),
@@ -94,7 +106,7 @@ public final class NitroContactDiscovery: Sendable {
         var request = URLRequest(url: endpoint)
         request.setValue("Basic " + Data("\(username):\(password)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
         let socket = session.webSocketTask(with: request)
-        socket.maximumMessageSize = 65536
+        socket.maximumMessageSize = NitroCdsiLimitsEnum.maxMessageBytes
         socket.resume()
         defer {
             socket.cancel(with: .normalClosure, reason: nil)
@@ -153,7 +165,9 @@ public final class NitroContactDiscovery: Sendable {
         }
     }
     private static func receive(_ socket: URLSessionWebSocketTask) async throws -> Data {
-        guard case .data(let bytes) = try await socket.receive(), bytes.count <= 65536 else {
+        guard case .data(let bytes) = try await socket.receive(),
+              bytes.count <= NitroCdsiLimitsEnum.maxMessageBytes
+        else {
             throw SignalError.invalidMessage("Expected a binary CDSI frame")
         }
         return bytes
@@ -222,7 +236,9 @@ enum NitroCdsiWire {
     }
     static func decode(_ data: Data) throws -> Response {
         let bytes = [UInt8](data)
-        guard bytes.count <= 65536 else { throw SignalError.invalidMessage("CDSI message too large") }
+        guard bytes.count <= NitroCdsiLimitsEnum.maxMessageBytes else {
+            throw SignalError.invalidMessage("CDSI message too large")
+        }
         var position = 0
         func varint() throws -> UInt64 {
             var value: UInt64 = 0

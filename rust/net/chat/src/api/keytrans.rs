@@ -565,7 +565,8 @@ pub(crate) mod test_support {
 
     use super::*;
 
-    pub const KEYTRANS_CONFIG_STAGING: env::KeyTransConfig = env::STAGING.keytrans_config;
+    pub const KEYTRANS_CONFIG_STAGING: env::KeyTransConfig =
+        env::KEYTRANS_CONFIG_SIGNAL_STAGING_FIXTURES;
 
     pub(crate) mod test_account {
         use std::borrow::Cow;

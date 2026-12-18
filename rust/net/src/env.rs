@@ -31,7 +31,7 @@ use rand::{Rng, rng};
 use crate::certs::{PROXY_G_ROOT_CERTIFICATES, SIGNAL_ROOT_CERTIFICATES};
 use crate::chat::RECOMMENDED_CHAT_WS_CONFIG;
 use crate::connect_state::ServiceName;
-use crate::enclave::{Cdsi, EnclaveEndpoint, EndpointParams, MrEnclave, SvrSgx};
+use crate::enclave::{Cdsi, EnclaveEndpoint, EndpointParams, MrEnclave, SvrBEndpoint, SvrSgx};
 
 const DEFAULT_HTTPS_PORT: NonZeroU16 = nonzero!(443_u16);
 pub const TIMESTAMP_HEADER_NAME: &str = "x-signal-timestamp";
@@ -417,10 +417,22 @@ pub(crate) const KEYTRANS_AUDITOR_KEY_MATERIAL_STAGING: &[&[u8; 32]] = &[
     &hex!("093ee42d95502b3e81f4e604179c82c149fffb96167642b9eb81b03d6e2dd636"),
 ];
 
-pub(crate) const KEYTRANS_CONFIG_STAGING: KeyTransConfig = KeyTransConfig {
+/// Original Signal Stage configuration for existing signed test fixtures.
+pub const KEYTRANS_CONFIG_SIGNAL_STAGING_FIXTURES: KeyTransConfig = KeyTransConfig {
     signing_key_material: KEYTRANS_SIGNING_KEY_MATERIAL_STAGING,
     vrf_key_material: KEYTRANS_VRF_KEY_MATERIAL_STAGING,
-    auditor_key_material: KEYTRANS_AUDITOR_KEY_MATERIAL_STAGING,
+    deployment_mode: KeyTransDeploymentMode::ThirdPartyAuditing(KEYTRANS_AUDITOR_KEY_MATERIAL_STAGING),
+};
+
+const KEYTRANS_SIGNING_KEY_MATERIAL_LETKNOW_STAGING: &[u8; 32] =
+    &hex!("887f8ef5608a7524c956096e9aa3483bebce3e528494756b8711b2cc487e6f1b");
+const KEYTRANS_VRF_KEY_MATERIAL_LETKNOW_STAGING: &[u8; 32] =
+    &hex!("56ec68bed65f538cb09770f13a0188d66e4ad3d5c54b7f2e47e0605a93e1d0bf");
+
+pub(crate) const KEYTRANS_CONFIG_STAGING: KeyTransConfig = KeyTransConfig {
+    signing_key_material: KEYTRANS_SIGNING_KEY_MATERIAL_LETKNOW_STAGING,
+    vrf_key_material: KEYTRANS_VRF_KEY_MATERIAL_LETKNOW_STAGING,
+    deployment_mode: KeyTransDeploymentMode::ContactMonitoring,
 };
 
 pub(crate) const KEYTRANS_SIGNING_KEY_MATERIAL_PROD: &[u8; 32] =
@@ -436,7 +448,7 @@ pub(crate) const KEYTRANS_AUDITOR_KEY_MATERIAL_PROD: &[&[u8; 32]] = &[
 pub(crate) const KEYTRANS_CONFIG_PROD: KeyTransConfig = KeyTransConfig {
     signing_key_material: KEYTRANS_SIGNING_KEY_MATERIAL_PROD,
     vrf_key_material: KEYTRANS_VRF_KEY_MATERIAL_PROD,
-    auditor_key_material: KEYTRANS_AUDITOR_KEY_MATERIAL_PROD,
+    deployment_mode: KeyTransDeploymentMode::ThirdPartyAuditing(KEYTRANS_AUDITOR_KEY_MATERIAL_PROD),
 };
 
 /// Configuration for a target network resource, like `chat.signal.org`.
@@ -487,10 +499,16 @@ pub struct ConnectionProxyConfig {
 }
 
 #[derive(Clone)]
+pub enum KeyTransDeploymentMode {
+    ContactMonitoring,
+    ThirdPartyAuditing(&'static [&'static [u8; 32]]),
+}
+
+#[derive(Clone)]
 pub struct KeyTransConfig {
     pub signing_key_material: &'static [u8; 32],
     pub vrf_key_material: &'static [u8; 32],
-    pub auditor_key_material: &'static [&'static [u8; 32]],
+    pub deployment_mode: KeyTransDeploymentMode,
 }
 
 pub enum StaticIpOrder<'a, R> {
@@ -751,16 +769,22 @@ impl From<KeyTransConfig> for PublicConfig {
         let KeyTransConfig {
             signing_key_material,
             vrf_key_material,
-            auditor_key_material,
+            deployment_mode,
         } = src;
         let signature_key =
             VerifyingKey::from_bytes(signing_key_material).expect("valid signing key material");
-        let auditor_keys = auditor_key_material
-            .iter()
-            .map(|bytes| VerifyingKey::from_bytes(bytes).expect("valid auditor key material"));
+        let mode = match deployment_mode {
+            KeyTransDeploymentMode::ContactMonitoring => DeploymentMode::ContactMonitoring,
+            KeyTransDeploymentMode::ThirdPartyAuditing(auditor_key_material) => {
+                let auditor_keys = auditor_key_material
+                    .iter()
+                    .map(|bytes| VerifyingKey::from_bytes(bytes).expect("valid auditor key material"));
+                DeploymentMode::ThirdPartyAuditing(VerifyingKeys::from(auditor_keys))
+            }
+        };
         let vrf_key = VrfPublicKey::try_from(*vrf_key_material).expect("valid VRF key material");
         Self {
-            mode: DeploymentMode::ThirdPartyAuditing(VerifyingKeys::from(auditor_keys)),
+            mode,
             signature_key,
             vrf_key,
         }
@@ -776,29 +800,29 @@ pub struct SvrBEnv<'a> {
     // a max-sized list of Options, which are often None but can be set.
     // Thus, if staging has 2 and prod has 1, they can set [Some(foo), Some(bar), None] and
     // [Some(baz), None, None] respectively.
-    current: [Option<EnclaveEndpoint<'a, SvrSgx>>; SVRB_ENV_MAX_CURRENT],
-    previous: [Option<EnclaveEndpoint<'a, SvrSgx>>; SVRB_ENV_MAX_PREVIOUS],
+    current: [Option<SvrBEndpoint<'a>>; SVRB_ENV_MAX_CURRENT],
+    previous: [Option<SvrBEndpoint<'a>>; SVRB_ENV_MAX_PREVIOUS],
 }
 
 impl<'a> SvrBEnv<'a> {
     pub const fn new(
-        current: [Option<EnclaveEndpoint<'a, SvrSgx>>; SVRB_ENV_MAX_CURRENT],
-        previous: [Option<EnclaveEndpoint<'a, SvrSgx>>; SVRB_ENV_MAX_PREVIOUS],
+        current: [Option<SvrBEndpoint<'a>>; SVRB_ENV_MAX_CURRENT],
+        previous: [Option<SvrBEndpoint<'a>>; SVRB_ENV_MAX_PREVIOUS],
     ) -> Self {
         Self { current, previous }
     }
 
-    pub fn current(&self) -> impl std::iter::Iterator<Item = &EnclaveEndpoint<'a, SvrSgx>> {
+    pub fn current(&self) -> impl std::iter::Iterator<Item = &SvrBEndpoint<'a>> {
         self.current.iter().filter_map(|a| a.as_ref())
     }
 
-    pub fn previous(&self) -> impl std::iter::Iterator<Item = &EnclaveEndpoint<'a, SvrSgx>> {
+    pub fn previous(&self) -> impl std::iter::Iterator<Item = &SvrBEndpoint<'a>> {
         self.previous.iter().filter_map(|a| a.as_ref())
     }
 
     pub fn current_and_previous(
         &self,
-    ) -> impl std::iter::Iterator<Item = &EnclaveEndpoint<'a, SvrSgx>> {
+    ) -> impl std::iter::Iterator<Item = &SvrBEndpoint<'a>> {
         self.current().chain(self.previous())
     }
 }
@@ -839,7 +863,7 @@ impl<'a> Env<'a> {
         ]);
         result.extend(
             svr_b.current_and_previous().map(|enclave_endpoint| {
-                enclave_endpoint.domain_config.static_fallback(rng.as_mut())
+                enclave_endpoint.domain_config().static_fallback(rng.as_mut())
             }),
         );
         result
@@ -862,16 +886,16 @@ pub const STAGING: Env<'static> = Env {
     },
     svr_b: SvrBEnv {
         current: [
-            Some(EnclaveEndpoint {
+            Some(SvrBEndpoint::Sgx(EnclaveEndpoint {
                 domain_config: DOMAIN_CONFIG_SVRB_STAGING,
                 ws_config: RECOMMENDED_WS_CONFIG,
                 params: ENDPOINT_PARAMS_SVRB_2026Q2_STAGING,
-            }),
-            Some(EnclaveEndpoint {
+            })),
+            Some(SvrBEndpoint::Sgx(EnclaveEndpoint {
                 domain_config: DOMAIN_CONFIG_SVRB_STAGING,
                 ws_config: RECOMMENDED_WS_CONFIG,
                 params: ENDPOINT_PARAMS_SVRB_2026Q1_STAGING,
-            }),
+            })),
             None,
         ],
         previous: [None, None, None],
@@ -895,20 +919,20 @@ pub const PROD: Env<'static> = Env {
     },
     svr_b: SvrBEnv {
         current: [
-            Some(EnclaveEndpoint {
+            Some(SvrBEndpoint::Sgx(EnclaveEndpoint {
                 domain_config: DOMAIN_CONFIG_SVRB_PROD,
                 ws_config: RECOMMENDED_WS_CONFIG,
                 params: ENDPOINT_PARAMS_SVRB_2026Q1_PROD,
-            }),
+            })),
             None,
             None,
         ],
         previous: [
-            Some(EnclaveEndpoint {
+            Some(SvrBEndpoint::Sgx(EnclaveEndpoint {
                 domain_config: DOMAIN_CONFIG_SVRB_PROD,
                 ws_config: RECOMMENDED_WS_CONFIG,
                 params: ENDPOINT_PARAMS_SVRB_2025Q3_PROD,
-            }),
+            })),
             None,
             None,
         ],
@@ -1107,6 +1131,267 @@ mod test {
         assert_eq!(
             resolved_set, static_set,
             "Resolved IP addresses do not match static ones for {hostname}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod letknow_keytrans_config_tests {
+    use super::*;
+
+    #[test]
+    fn letknow_staging_uses_contact_monitoring() {
+        let config: PublicConfig = STAGING.keytrans_config.into();
+        assert!(matches!(config.mode, DeploymentMode::ContactMonitoring));
+        assert_eq!(config.signature_key.as_bytes(), KEYTRANS_SIGNING_KEY_MATERIAL_LETKNOW_STAGING);
+        assert_eq!(config.vrf_key.as_bytes(), KEYTRANS_VRF_KEY_MATERIAL_LETKNOW_STAGING);
+        assert_ne!(config.signature_key.as_bytes(), KEYTRANS_SIGNING_KEY_MATERIAL_STAGING);
+        assert_ne!(config.vrf_key.as_bytes(), KEYTRANS_VRF_KEY_MATERIAL_STAGING);
+    }
+
+    #[test]
+    fn signal_staging_fixtures_keep_original_policy() {
+        let config: PublicConfig = KEYTRANS_CONFIG_SIGNAL_STAGING_FIXTURES.into();
+        assert!(matches!(config.mode, DeploymentMode::ThirdPartyAuditing(_)));
+        assert_eq!(config.signature_key.as_bytes(), KEYTRANS_SIGNING_KEY_MATERIAL_STAGING);
+        assert_eq!(config.vrf_key.as_bytes(), KEYTRANS_VRF_KEY_MATERIAL_STAGING);
+    }
+
+    #[test]
+    fn production_keeps_original_policy() {
+        let config: PublicConfig = PROD.keytrans_config.into();
+        assert!(matches!(config.mode, DeploymentMode::ThirdPartyAuditing(_)));
+        assert_eq!(config.signature_key.as_bytes(), KEYTRANS_SIGNING_KEY_MATERIAL_PROD);
+        assert_eq!(config.vrf_key.as_bytes(), KEYTRANS_VRF_KEY_MATERIAL_PROD);
+    }
+}
+
+#[cfg(test)]
+mod svrb_typed_endpoint_tests {
+    use super::*;
+
+    fn assert_sgx_order<'a>(
+        endpoints: impl Iterator<Item = &'a SvrBEndpoint<'static>>,
+        expected: &[EndpointParams<'static, SvrSgx>],
+    ) {
+        let endpoints = endpoints.collect::<Vec<_>>();
+        assert_eq!(endpoints.len(), expected.len());
+        for (endpoint, expected) in endpoints.into_iter().zip(expected) {
+            let SvrBEndpoint::Sgx(endpoint) = endpoint else {
+                panic!("existing environment must retain its SGX endpoints");
+            };
+            assert_eq!(endpoint.params.mr_enclave.as_ref(), expected.mr_enclave.as_ref());
+        }
+    }
+
+    #[test]
+    fn existing_environments_keep_sgx_topology() {
+        let staging = STAGING;
+        assert_sgx_order(staging.svr_b.current(), &[
+            ENDPOINT_PARAMS_SVRB_2026Q2_STAGING,
+            ENDPOINT_PARAMS_SVRB_2026Q1_STAGING,
+        ]);
+        assert_eq!(staging.svr_b.previous().count(), 0);
+        let prod = PROD;
+        assert_sgx_order(prod.svr_b.current(), &[ENDPOINT_PARAMS_SVRB_2026Q1_PROD]);
+        assert_sgx_order(prod.svr_b.previous(), &[ENDPOINT_PARAMS_SVRB_2025Q3_PROD]);
+    }
+
+    #[test]
+    fn mixed_endpoints_preserve_order_and_domain_config() {
+        let staging = STAGING;
+        let SvrBEndpoint::Sgx(sgx) = staging.svr_b.current().next().unwrap() else {
+            panic!("expected SGX fixture");
+        };
+        // Structural fixture only: no handshake or deployed Nitro policy.
+        let nitro = EnclaveEndpoint {
+            domain_config: DOMAIN_CONFIG_SVRB_PROD,
+            ws_config: sgx.ws_config,
+            params: EndpointParams {
+                mr_enclave: MrEnclave::new(&[1u8; 144][..]),
+                raft_config: sgx.params.raft_config,
+            },
+        };
+        let env = SvrBEnv::new(
+            [Some(SvrBEndpoint::Nitro(nitro)), None, Some(SvrBEndpoint::Sgx(sgx.clone()))],
+            [None, Some(SvrBEndpoint::Sgx(sgx.clone())), None],
+        );
+        assert_eq!(env.current().count(), 2);
+        assert_eq!(env.previous().count(), 1);
+        let endpoints = env.current_and_previous().collect::<Vec<_>>();
+        assert_eq!(endpoints.len(), 3);
+        assert!(matches!(endpoints[0], SvrBEndpoint::Nitro(_)));
+        assert!(matches!(endpoints[1], SvrBEndpoint::Sgx(_)));
+        assert!(matches!(endpoints[2], SvrBEndpoint::Sgx(_)));
+        for (endpoint, expected) in endpoints.into_iter().zip([
+            &DOMAIN_CONFIG_SVRB_PROD,
+            &sgx.domain_config,
+            &sgx.domain_config,
+        ]) {
+            assert_eq!(endpoint.domain_config().connect.hostname, expected.connect.hostname);
+            assert_eq!(endpoint.domain_config().connect.port, expected.connect.port);
+        }
+    }
+}
+
+#[cfg(test)]
+mod svrb_letknow_staging_policy_tests {
+    use super::*;
+    use crate::enclave::{EnclaveKind, SvrNitro};
+
+    // Diagnostic candidate only; never used by STAGING or PROD.
+    const PCRS_SVRB_LETKNOW_STAGING: [u8; 144] = [
+        // PCR0
+        0x6e, 0x32, 0x3a, 0x60, 0xbf, 0xb7, 0xd4, 0xaa, 0xa0, 0x1a, 0xfb, 0x28,
+        0xfd, 0x1c, 0x6b, 0xe2, 0xcd, 0x49, 0xf2, 0xde, 0xf4, 0xc3, 0x50, 0x4b,
+        0xe7, 0xd7, 0x95, 0x6a, 0xc7, 0xb7, 0xfe, 0x16, 0x17, 0x0f, 0xb7, 0xb7,
+        0xa2, 0x54, 0xa4, 0x7b, 0xd6, 0x3b, 0xe0, 0x39, 0xf0, 0x76, 0x9d, 0xc2,
+        // PCR1
+        0x4b, 0x4d, 0x5b, 0x36, 0x61, 0xb3, 0xef, 0xc1, 0x29, 0x20, 0x90, 0x0c,
+        0x80, 0xe1, 0x26, 0xe4, 0xce, 0x78, 0x3c, 0x52, 0x2d, 0xe6, 0xc0, 0x2a,
+        0x2a, 0x5b, 0xf7, 0xaf, 0x3a, 0x2b, 0x93, 0x27, 0xb8, 0x67, 0x76, 0xf1,
+        0x88, 0xe4, 0xbe, 0x1c, 0x1c, 0x40, 0x4a, 0x12, 0x9d, 0xbd, 0xa4, 0x93,
+        // PCR2
+        0x35, 0x00, 0xf4, 0x31, 0x4c, 0x7a, 0x76, 0xc0, 0x19, 0xb3, 0x19, 0x52,
+        0x66, 0x75, 0x08, 0x3b, 0xf6, 0xd7, 0x1a, 0xca, 0xa4, 0xbe, 0x01, 0x6b,
+        0xaa, 0xa5, 0xa4, 0x7d, 0x3a, 0x80, 0x3b, 0xbd, 0x2a, 0x87, 0x72, 0xa2,
+        0x3b, 0xee, 0x16, 0xb4, 0x8b, 0x00, 0x10, 0xbd, 0xb3, 0x5c, 0x46, 0x1f,
+    ];
+
+    const RAFT_CONFIG_SVRB_LETKNOW_STAGING: attest::svr2::RaftConfig = attest::svr2::RaftConfig {
+        min_voting_replicas: 3,
+        max_voting_replicas: 9,
+        super_majority: 0,
+        group_id: 6234901223483228855,
+        db_version: 4, // DATABASE_VERSION_SVR4
+        attestation_timeout: 3600,
+        simulated: false,
+    };
+
+    const DOMAIN_CONFIG_SVRB_LETKNOW_STAGING: DomainConfig = DomainConfig {
+        connect: ConnectionConfig {
+            service: ServiceName("svrb"),
+            hostname: "svrb.stage.letknow.info",
+            port: nonzero!(8447_u16),
+            cert: RootCertificates::FromStaticDers(&[include_bytes!("../res/letknow-stage.cer")]),
+            min_tls_version: Some(SslVersion::TLS1_3),
+            http_version: Some(HttpVersion::Http1_1),
+            confirmation_header_name: None,
+            proxy: None,
+        },
+        ip_v4: &[],
+        ip_v6: &[],
+    };
+
+    const ENDPOINT_PARAMS_SVRB_LETKNOW_STAGING: EndpointParams<'static, SvrNitro> =
+        EndpointParams {
+            mr_enclave: MrEnclave::new(&PCRS_SVRB_LETKNOW_STAGING),
+            raft_config: &RAFT_CONFIG_SVRB_LETKNOW_STAGING,
+        };
+
+    const ENDPOINT_SVRB_LETKNOW_STAGING: SvrBEndpoint<'static> = SvrBEndpoint::Nitro(EnclaveEndpoint {
+        domain_config: DOMAIN_CONFIG_SVRB_LETKNOW_STAGING,
+        ws_config: RECOMMENDED_WS_CONFIG,
+        params: ENDPOINT_PARAMS_SVRB_LETKNOW_STAGING,
+    });
+
+    #[test]
+    fn expected_pcr_order() {
+        let SvrBEndpoint::Nitro(endpoint) = ENDPOINT_SVRB_LETKNOW_STAGING else {
+            panic!("expected Nitro endpoint");
+        };
+        let expected = [
+            hex!("6e323a60bfb7d4aaa01afb28fd1c6be2cd49f2def4c3504be7d7956ac7b7fe16170fb7b7a254a47bd63be039f0769dc2"),
+            hex!("4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493"),
+            hex!("3500f4314c7a76c019b319526675083bf6d71acaa4be016baaa5a47d3a803bbd2a8772a23bee16b48b0010bdb35c461f"),
+        ];
+        let bytes = endpoint.params.mr_enclave.as_ref();
+        assert_eq!(bytes.len(), 144);
+        for (actual, expected) in bytes.chunks_exact(48).zip(expected) {
+            assert_eq!(actual, expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn expected_raft_policy() {
+        let SvrBEndpoint::Nitro(endpoint) = ENDPOINT_SVRB_LETKNOW_STAGING else {
+            panic!("expected Nitro endpoint");
+        };
+        let raft = endpoint.params.raft_config;
+        assert_eq!(raft.min_voting_replicas, 3);
+        assert_eq!(raft.max_voting_replicas, 9);
+        assert_eq!(raft.super_majority, 0);
+        assert_eq!(raft.group_id, 6234901223483228855);
+        assert_eq!(raft.db_version, 4);
+        assert_eq!(raft.attestation_timeout, 3600);
+        assert!(!raft.simulated);
+    }
+
+    #[test]
+    fn expected_direct_route_configuration() {
+        let SvrBEndpoint::Nitro(endpoint) = ENDPOINT_SVRB_LETKNOW_STAGING else {
+            panic!("expected Nitro endpoint");
+        };
+        let domain = &endpoint.domain_config;
+        assert_eq!(domain.connect.hostname, "svrb.stage.letknow.info");
+        assert_eq!(domain.connect.port.get(), 8447);
+        assert!(matches!(domain.connect.min_tls_version, Some(v) if v == SslVersion::TLS1_3));
+        assert!(matches!(domain.connect.http_version, Some(HttpVersion::Http1_1)));
+        assert!(domain.connect.confirmation_header_name.is_none());
+        assert!(domain.connect.proxy.is_none());
+        assert!(domain.ip_v4.is_empty());
+        assert!(domain.ip_v6.is_empty());
+        assert!(matches!(
+            &domain.connect.cert,
+            RootCertificates::FromStaticDers(ders)
+                if ders.len() == 1 && ders[0] == include_bytes!("../res/letknow-stage.cer")
+        ));
+        assert_eq!(SvrNitro::url_path(endpoint.params.mr_enclave.as_ref()).as_str(), "/v1/enclave");
+    }
+
+    #[test]
+    fn native_verifier_rejects_invalid_messages() {
+        use crate::enclave::NewHandshake;
+
+        for message in [vec![], vec![0xff], vec![0; 16_384 + 65]] {
+            assert!(
+                SvrNitro::new_handshake(&ENDPOINT_PARAMS_SVRB_LETKNOW_STAGING, &message).is_err(),
+                "native verifier unexpectedly accepted invalid input"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires a fresh private local Stage evidence file"]
+    fn verify_captured_stage_evidence() {
+        use crate::enclave::NewHandshake;
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        const MAX_MESSAGE_SIZE: u64 = 16_384 + 64;
+        let path = PathBuf::from(
+            std::env::var_os("LETKNOW_SVRB_EVIDENCE_FILE").expect("local evidence file required"),
+        );
+        assert!(path.is_absolute(), "absolute evidence path required");
+        let metadata = std::fs::symlink_metadata(&path).expect("evidence metadata unavailable");
+        assert!(metadata.is_file(), "regular evidence file required");
+        assert_eq!(metadata.permissions().mode() & 0o077, 0, "private evidence file required");
+        assert!((1..=MAX_MESSAGE_SIZE).contains(&metadata.len()), "invalid evidence file size");
+
+        let file = std::fs::File::open(&path).expect("evidence file unavailable");
+        let opened = file.metadata().expect("opened evidence metadata unavailable");
+        assert!(opened.is_file(), "regular evidence file required");
+        assert_eq!(opened.permissions().mode() & 0o077, 0, "private evidence file required");
+        let mut message = Vec::new();
+        file.take(MAX_MESSAGE_SIZE + 1).read_to_end(&mut message).expect("evidence read failed");
+        assert!((1..=MAX_MESSAGE_SIZE as usize).contains(&message.len()), "invalid evidence size");
+        assert_eq!(message.len() as u64, metadata.len(), "evidence length changed");
+
+        assert!(
+            SvrNitro::new_handshake(&ENDPOINT_PARAMS_SVRB_LETKNOW_STAGING, &message).is_ok(),
+            "native attestation rejected; do not activate Stage"
         );
     }
 }

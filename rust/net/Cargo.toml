@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 libsignal-net-infra = { path = "infra" }
 
-attest = { workspace = true }
+attest = { workspace = true, features = ["nitro-recovery"] }
 libsignal-account-keys = { workspace = true }
 libsignal-core = { workspace = true }
 libsignal-keytrans = { workspace = true }

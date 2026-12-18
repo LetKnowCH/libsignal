@@ -11,7 +11,10 @@ use libsignal_net_infra::utils::NetworkChangeEvent;
 
 use crate::auth::Auth;
 use crate::connect_state::{ConnectState, ConnectionResources, SUGGESTED_CONNECT_CONFIG};
-use crate::enclave::{self, EnclaveEndpoint, NewHandshake, SvrBFlavor};
+use crate::enclave::{
+    self, EnclaveEndpoint, IntoAttestedConnection, LabeledConnection, NewHandshake, SvrBEndpoint,
+    SvrBFlavor,
+};
 use crate::svr::SvrConnection;
 
 pub async fn direct_connect<Enclave>(
@@ -47,4 +50,20 @@ where
         auth,
     )
     .await
+}
+
+/// Connect using the configured attestation kind; never retry as another kind.
+pub async fn direct_connect_endpoint(
+    endpoint: &SvrBEndpoint<'static>,
+    auth: &Auth,
+    network_change_event: &NetworkChangeEvent,
+) -> Result<LabeledConnection, enclave::Error> {
+    match endpoint {
+        SvrBEndpoint::Sgx(endpoint) => direct_connect(endpoint, auth, network_change_event)
+            .await
+            .map(IntoAttestedConnection::into_labeled_connection),
+        SvrBEndpoint::Nitro(endpoint) => direct_connect(endpoint, auth, network_change_event)
+            .await
+            .map(IntoAttestedConnection::into_labeled_connection),
+    }
 }

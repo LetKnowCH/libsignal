@@ -16,10 +16,10 @@ use clap::Parser as _;
 use hex::ToHex as _;
 use libsignal_account_keys::{AccountEntropyPool, BackupKey};
 use libsignal_net::auth::Auth;
-use libsignal_net::enclave::{EnclaveEndpoint, PpssSetup, SvrSgx};
+use libsignal_net::enclave::{PpssSetup, SvrBEndpoint};
 use libsignal_net::env::SvrBEnv;
 use libsignal_net::svrb;
-use libsignal_net::svrb::direct::direct_connect;
+use libsignal_net::svrb::direct::direct_connect_endpoint;
 use libsignal_net::svrb::traits::*;
 use libsignal_net_infra::utils::no_network_change_events;
 use rand::TryRngCore;
@@ -52,7 +52,7 @@ struct Args {
 #[derive(Clone, Copy)]
 struct SvrBClient<'a> {
     auth: &'a Auth,
-    endpoint: &'a EnclaveEndpoint<'static, SvrSgx>,
+    endpoint: &'a SvrBEndpoint<'static>,
 }
 
 #[async_trait]
@@ -60,7 +60,7 @@ impl SvrBConnect for SvrBClient<'_> {
     type Env = SvrBEnv<'static>;
 
     async fn connect(&self) -> <Self::Env as PpssSetup>::ConnectionResults {
-        direct_connect(self.endpoint, self.auth, &no_network_change_events()).await
+        direct_connect_endpoint(self.endpoint, self.auth, &no_network_change_events()).await
     }
 }
 

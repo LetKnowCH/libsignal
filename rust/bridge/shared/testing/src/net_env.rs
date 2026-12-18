@@ -10,7 +10,9 @@ use const_str::ip_addr;
 use libsignal_net::chat::RECOMMENDED_CHAT_WS_CONFIG;
 use libsignal_net::connect_state::ServiceName;
 use libsignal_net::enclave::{Cdsi, EnclaveEndpoint, EndpointParams, MrEnclave, SvrSgx};
-use libsignal_net::env::{ConnectionConfig, DomainConfig, Env, KeyTransConfig, SvrBEnv};
+use libsignal_net::env::{
+    ConnectionConfig, DomainConfig, Env, KeyTransConfig, KeyTransDeploymentMode, SvrBEnv,
+};
 use libsignal_net::infra::RECOMMENDED_WS_CONFIG;
 use libsignal_net::infra::certs::RootCertificates;
 use libsignal_net::infra::route::HttpVersion;
@@ -75,7 +77,7 @@ const DUMMY_SVRB_ENDPOINT_PARAMS: EndpointParams<'static, SvrSgx> = EndpointPara
 const DUMMY_KEYTRANS_CONFIG: KeyTransConfig = KeyTransConfig {
     signing_key_material: &[0; 32],
     vrf_key_material: &[0; 32],
-    auditor_key_material: &[&[0; 32]],
+    deployment_mode: KeyTransDeploymentMode::ThirdPartyAuditing(&[&[0; 32]]),
 };
 
 pub(crate) fn localhost_test_env_with_ports(
@@ -119,7 +121,7 @@ pub(crate) fn localhost_test_env_with_ports(
         },
         svr_b: SvrBEnv::new(
             [
-                Some(EnclaveEndpoint {
+                Some(libsignal_net::enclave::SvrBEndpoint::Sgx(EnclaveEndpoint {
                     domain_config: localhost_test_domain_config_with_port_and_cert(
                         ServiceName("svrb"),
                         ports.svrb_port,
@@ -128,7 +130,7 @@ pub(crate) fn localhost_test_env_with_ports(
                     ),
                     ws_config: RECOMMENDED_WS_CONFIG,
                     params: DUMMY_SVRB_ENDPOINT_PARAMS,
-                }),
+                })),
                 None,
                 None,
             ],
