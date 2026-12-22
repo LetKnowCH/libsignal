@@ -20,7 +20,7 @@ Pod::Spec.new do |s|
   s.source_files = ['swift/Sources/**/*.swift', 'swift/Sources/**/*.m']
   s.preserve_paths = [
     'swift/Sources/SignalFfi',
-    'bin/fetch_archive.py',
+    'prebuilt/libsignal-client-ios-build-v0.94.1-letknow.2.tar.gz',
     'acknowledgments/acknowledgments-ios.plist',
   ]
 
@@ -32,15 +32,11 @@ Pod::Spec.new do |s|
       'LIBSIGNAL_FFI_BUILD_PATH' => 'target/$(CARGO_BUILD_TARGET)/release',
       # Store libsignal_ffi.a builds in a project-wide directory
       # because we keep simulator and device builds next to each other.
-      'LIBSIGNAL_FFI_TEMP_DIR' => '$(PROJECT_TEMP_DIR)/libsignal_ffi',
+      'LIBSIGNAL_FFI_TEMP_DIR' => '$(PROJECT_TEMP_DIR)/libsignal_ffi_bundled_49b3b06',
       'LIBSIGNAL_FFI_LIB_TO_LINK' => '$(LIBSIGNAL_FFI_TEMP_DIR)/$(LIBSIGNAL_FFI_BUILD_PATH)/libsignal_ffi.a',
 
       # Make sure we link the static library, not a dynamic one.
       'OTHER_LDFLAGS' => '$(LIBSIGNAL_FFI_LIB_TO_LINK)',
-
-      'LIBSIGNAL_FFI_PREBUILD_ARCHIVE' => "libsignal-client-ios-build-v#{s.version}.tar.gz",
-      'LIBSIGNAL_FFI_PREBUILD_CHECKSUM' => ENV.fetch('LIBSIGNAL_FFI_PREBUILD_CHECKSUM', ''),
-      'LIBSIGNAL_FFI_PREBUILD_URL' => ENV.fetch('LIBSIGNAL_FFI_PREBUILD_URL', "https://github.com/LetKnowCH/libsignal/releases/download/v#{s.version}/libsignal-client-ios-build-v#{s.version}.tar.gz"),
 
       'CARGO_BUILD_TARGET[sdk=iphonesimulator*][arch=arm64]' => 'aarch64-apple-ios-sim',
       'CARGO_BUILD_TARGET[sdk=iphonesimulator*][arch=*]' => 'x86_64-apple-ios',
@@ -75,41 +71,23 @@ Pod::Spec.new do |s|
   s.user_target_xcconfig = user_target_xcconfig
 
   s.script_phases = [
-    { name: 'Download libsignal-ffi if not in cache',
+    { name: 'Verify and extract bundled iOS FFI',
       execution_position: :before_compile,
-      # It's not *ideal* to check the cache every build, but it's usually just a shasum.
-      # It might be possible to rely on the relative mtimes of the podspec and the fetched archive,
-      # but I wouldn't want to risk a mismatched archive giving us cryptic errors at link or run
-      # time later. This Is Fine.
-      always_out_of_date: '1',
-      script: %q(
-        set -euo pipefail
-        if [ -e "${PODS_TARGET_SRCROOT}/swift/build_ffi.sh" ]; then
-          # Local development
-          exit 0
-        fi
-        "${PODS_TARGET_SRCROOT}"/bin/fetch_archive.py -u "${LIBSIGNAL_FFI_PREBUILD_URL}" -c "${LIBSIGNAL_FFI_PREBUILD_CHECKSUM}" -o "${USER_LIBRARY_DIR}/Caches/org.signal.libsignal"
-      ),
-    },
-    { name: 'Extract libsignal-ffi prebuild',
-      execution_position: :before_compile,
-      input_files: ['$(USER_LIBRARY_DIR)/Caches/org.signal.libsignal/$(LIBSIGNAL_FFI_PREBUILD_ARCHIVE)'],
+      input_files: ['$(PODS_TARGET_SRCROOT)/prebuilt/libsignal-client-ios-build-v0.94.1-letknow.2.tar.gz'],
       output_files: ['$(LIBSIGNAL_FFI_LIB_TO_LINK)'],
-      script: %q(
-        set -euo pipefail
-        rm -rf "${LIBSIGNAL_FFI_TEMP_DIR}"
-        if [ -e "${PODS_TARGET_SRCROOT}/swift/build_ffi.sh" ]; then
-          # Local development
-          ln -fns "${PODS_TARGET_SRCROOT}" "${LIBSIGNAL_FFI_TEMP_DIR}"
-        elif [ -e "${SCRIPT_INPUT_FILE_0}" ]; then
-          mkdir -p "${LIBSIGNAL_FFI_TEMP_DIR}"
-          cd "${LIBSIGNAL_FFI_TEMP_DIR}"
-          tar -m -x -f "${SCRIPT_INPUT_FILE_0}"
-        else
-          echo 'error: could not download libsignal_ffi.a; please provide LIBSIGNAL_FFI_PREBUILD_CHECKSUM' >&2
-          exit 1
-        fi
-      ),
+      script: %q{
+        set -eu
+        expected=6dca4268a08c73213c3c7b15b0591b49393067a388e940fc0cf2ec6ed850d26b
+        actual=$(shasum -a 256 "$SCRIPT_INPUT_FILE_0")
+        [ "${actual%% *}" = "$expected" ] || { echo "error: Invalid bundled FFI checksum"; exit 1; }
+        case "$CARGO_BUILD_TARGET" in
+          aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-apple-ios) ;;
+          *) echo "error: Unsupported iOS FFI target $CARGO_BUILD_TARGET"; exit 1 ;;
+        esac
+        mkdir -p "$(dirname "$LIBSIGNAL_FFI_LIB_TO_LINK")"
+        tar -xOf "$SCRIPT_INPUT_FILE_0" "target/$CARGO_BUILD_TARGET/release/libsignal_ffi.a" > "$LIBSIGNAL_FFI_LIB_TO_LINK"
+        test -s "$LIBSIGNAL_FFI_LIB_TO_LINK"
+      },
     }
   ]
 
